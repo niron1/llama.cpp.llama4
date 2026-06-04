@@ -60,6 +60,29 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 //
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
 
+// gpt0604: sample while preventing Hebrew/foreign-script mixing inside one unfinished word.
+// Chosen over output post-processing because this prevents the bad token before it enters stream/history.
+llama_token common_sampler_sample_kaytek_no_mixed_script(
+        struct common_sampler * gsmpl,
+        struct llama_context * ctx,
+        int idx,
+        bool word_has_hebrew,
+        bool word_has_foreign,
+        bool grammar_first = false);
+
+
+// gpt0604: sample while blocking letter scripts other than Hebrew and Latin.
+// Allows Hebrew, English/Latin, digits, punctuation, JSON/url symbols, whitespace, and emoji.
+llama_token common_sampler_sample_kaytek_hebrew_latin_only(
+        struct common_sampler * gsmpl,
+        struct llama_context * ctx,
+        int idx,
+        bool grammar_first = false);
+
+
+
+
+
 // generalized version of common_sampler_sample
 //
 // will cross-reference the sampled tokens with a batch of draft tokens and accept those that match

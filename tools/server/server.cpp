@@ -116,6 +116,8 @@ struct slot_params {
     bool return_tokens   = false;
     bool return_progress = false;
 
+    bool prevent_hebrew_non_hebrew_mixed_words = false; // gpt0604: prevent Hebrew/foreign-script mixing inside one word.
+    bool prevent_non_hebrew_non_latin_script_words = false; // gpt0604: block non-Hebrew/non-Latin letter scripts.
     int32_t n_keep    =  0; // number of tokens to keep from initial prompt
     int32_t n_discard =  0; // number of tokens after n_keep that may be discarded when shifting context, 0 defaults to half
     int32_t n_predict = -1; // new tokens to predict
@@ -239,6 +241,8 @@ struct slot_params {
             {"n_discard",                 n_discard},
             {"ignore_eos",                sampling.ignore_eos},
             {"stream",                    stream},
+            {"prevent_hebrew_non_hebrew_mixed_words", prevent_hebrew_non_hebrew_mixed_words},
+            {"prevent_non_hebrew_non_latin_script_words", prevent_non_hebrew_non_latin_script_words},
             {"logit_bias",                format_logit_bias(sampling.logit_bias)},
             {"n_probs",                   sampling.n_probs},
             {"min_keep",                  sampling.min_keep},
@@ -317,6 +321,8 @@ struct server_task {
         params.cache_prompt     = json_value(data,       "cache_prompt",       true);
         params.return_tokens    = json_value(data,       "return_tokens",      false);
         params.return_progress  = json_value(data,       "return_progress",    false);
+        params.prevent_hebrew_non_hebrew_mixed_words = json_value(data, "prevent_hebrew_non_hebrew_mixed_words", defaults.prevent_hebrew_non_hebrew_mixed_words);
+        params.prevent_non_hebrew_non_latin_script_words = json_value(data, "prevent_non_hebrew_non_latin_script_words", defaults.prevent_non_hebrew_non_latin_script_words);
         params.n_predict        = json_value(data,       "n_predict",          json_value(data, "max_tokens", defaults.n_predict));
         params.n_indent         = json_value(data,       "n_indent",           defaults.n_indent);
         params.n_keep           = json_value(data,       "n_keep",             defaults.n_keep);
@@ -1476,6 +1482,9 @@ struct server_slot {
 
     llama_token sampled;
 
+    bool kaytek_word_has_hebrew = false; // gpt0604: current unfinished generated word contains Hebrew.
+    bool kaytek_word_has_foreign = false; // gpt0604: current unfinished generated word contains foreign script.
+
     common_chat_format chat_format = COMMON_CHAT_FORMAT_CONTENT_ONLY;
     std::vector<std::string> generated_tool_call_ids;
 
@@ -1516,6 +1525,9 @@ struct server_slot {
         chat_msg = {};
         json_schema = json();
         generated_tool_call_ids.clear();
+
+        kaytek_word_has_hebrew = false;
+        kaytek_word_has_foreign = false;
 
         // clear speculative decoding stats
         n_draft_total = 0;
@@ -2079,6 +2091,108 @@ struct server_response {
         condition_results.notify_all();
     }
 };
+
+
+// gpt0604: keep sampling-time word state independent from generated_text buffering.
+// Chosen over rescanning slot.generated_text because generation/streaming buffers can lag the sampler.
+static bool kaytek_server_utf8_next(const std::string & s, size_t & i, uint32_t & cp) {
+    if (i >= s.size()) {
+        return false;
+    }
+
+    const unsigned char c0 = (unsigned char) s[i];
+
+    if (c0 < 0x80) {
+        cp = c0;
+        i += 1;
+        return true;
+    }
+
+    if ((c0 & 0xE0) == 0xC0 && i + 1 < s.size()) {
+        const unsigned char c1 = (unsigned char) s[i + 1];
+        if ((c1 & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c0 & 0x1F) << 6) | (uint32_t)(c1 & 0x3F);
+            i += 2;
+            return true;
+        }
+    }
+
+    if ((c0 & 0xF0) == 0xE0 && i + 2 < s.size()) {
+        const unsigned char c1 = (unsigned char) s[i + 1];
+        const unsigned char c2 = (unsigned char) s[i + 2];
+        if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c0 & 0x0F) << 12) | ((uint32_t)(c1 & 0x3F) << 6) | (uint32_t)(c2 & 0x3F);
+            i += 3;
+            return true;
+        }
+    }
+
+    if ((c0 & 0xF8) == 0xF0 && i + 3 < s.size()) {
+        const unsigned char c1 = (unsigned char) s[i + 1];
+        const unsigned char c2 = (unsigned char) s[i + 2];
+        const unsigned char c3 = (unsigned char) s[i + 3];
+        if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c0 & 0x07) << 18) | ((uint32_t)(c1 & 0x3F) << 12) | ((uint32_t)(c2 & 0x3F) << 6) | (uint32_t)(c3 & 0x3F);
+            i += 4;
+            return true;
+        }
+    }
+
+    cp = 0x20;
+    i += 1;
+    return true;
+}
+
+static bool kaytek_server_is_hebrew(uint32_t cp) {
+    return cp >= 0x0590 && cp <= 0x05FF;
+}
+
+static bool kaytek_server_is_foreign_letter(uint32_t cp) {
+    return
+        (cp >= 0x0041 && cp <= 0x005A) ||
+        (cp >= 0x0061 && cp <= 0x007A) ||
+        (cp >= 0x00C0 && cp <= 0x024F) ||
+        (cp >= 0x0370 && cp <= 0x03FF) ||
+        (cp >= 0x0400 && cp <= 0x04FF) ||
+        (cp >= 0x0600 && cp <= 0x06FF) ||
+        (cp >= 0x3040 && cp <= 0x30FF) ||
+        (cp >= 0x3400 && cp <= 0x4DBF) ||
+        (cp >= 0x4E00 && cp <= 0x9FFF) ||
+        (cp >= 0xAC00 && cp <= 0xD7AF);
+}
+
+static bool kaytek_server_is_word_boundary(uint32_t cp) {
+    return
+        cp <= 0x20 ||
+        cp == '.' || cp == ',' || cp == '!' || cp == '?' ||
+        cp == ';' || cp == ':' ||
+        cp == '(' || cp == ')' || cp == '[' || cp == ']' ||
+        cp == '{' || cp == '}' ||
+        cp == '"' || cp == '\'' ||
+        cp == '-' || cp == 0x2013 || cp == 0x2014 ||
+        cp == '/' || cp == '\\' ||
+        cp == 0x05BE;
+}
+
+static void kaytek_update_word_script_state(server_slot & slot, const std::string & piece) {
+    size_t i = 0;
+    uint32_t cp = 0;
+
+    while (kaytek_server_utf8_next(piece, i, cp)) {
+        if (kaytek_server_is_word_boundary(cp)) {
+            slot.kaytek_word_has_hebrew = false;
+            slot.kaytek_word_has_foreign = false;
+            continue;
+        }
+
+        if (kaytek_server_is_hebrew(cp)) {
+            slot.kaytek_word_has_hebrew = true;
+        } else if (kaytek_server_is_foreign_letter(cp)) {
+            slot.kaytek_word_has_foreign = true;
+        }
+    }
+}
+
 
 struct server_context {
     common_params params_base;
@@ -3892,11 +4006,25 @@ struct server_context {
 
                 const int tok_idx = slot.i_batch - i;
 
-                llama_token id = common_sampler_sample(slot.smpl, ctx, tok_idx);
+                llama_token id = slot.params.prevent_non_hebrew_non_latin_script_words
+                    ? common_sampler_sample_kaytek_hebrew_latin_only(slot.smpl, ctx, tok_idx)
+                    : slot.params.prevent_hebrew_non_hebrew_mixed_words
+                        ? common_sampler_sample_kaytek_no_mixed_script(
+                            slot.smpl,
+                            ctx,
+                            tok_idx,
+                            slot.kaytek_word_has_hebrew,
+                            slot.kaytek_word_has_foreign
+                        )
+                        : common_sampler_sample(slot.smpl, ctx, tok_idx);
 
                 slot.i_batch = -1;
 
                 common_sampler_accept(slot.smpl, id, true);
+
+                if (slot.params.prevent_hebrew_non_hebrew_mixed_words) {
+                    const std::string kaytek_piece = common_token_to_piece(ctx, id, false);
+                    kaytek_update_word_script_state(slot, kaytek_piece);                }
 
                 slot.n_decoded += 1;
 

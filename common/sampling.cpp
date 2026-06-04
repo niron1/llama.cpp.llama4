@@ -382,6 +382,366 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return cur_p.data[cur_p.selected].id;
 }
 
+
+// gpt0604: narrow Unicode/script guard for Hebrew output.
+// Chosen over grammar because grammar would overconstrain creativity and standalone foreign words.
+static bool kaytek_utf8_next(const std::string & s, size_t & i, uint32_t & cp) {
+    if (i >= s.size()) {
+        return false;
+    }
+
+    const unsigned char c0 = (unsigned char) s[i];
+
+    if (c0 < 0x80) {
+        cp = c0;
+        i += 1;
+        return true;
+    }
+
+    if ((c0 & 0xE0) == 0xC0 && i + 1 < s.size()) {
+        const unsigned char c1 = (unsigned char) s[i + 1];
+        if ((c1 & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c0 & 0x1F) << 6) | (uint32_t)(c1 & 0x3F);
+            i += 2;
+            return true;
+        }
+    }
+
+    if ((c0 & 0xF0) == 0xE0 && i + 2 < s.size()) {
+        const unsigned char c1 = (unsigned char) s[i + 1];
+        const unsigned char c2 = (unsigned char) s[i + 2];
+        if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c0 & 0x0F) << 12) | ((uint32_t)(c1 & 0x3F) << 6) | (uint32_t)(c2 & 0x3F);
+            i += 3;
+            return true;
+        }
+    }
+
+    if ((c0 & 0xF8) == 0xF0 && i + 3 < s.size()) {
+        const unsigned char c1 = (unsigned char) s[i + 1];
+        const unsigned char c2 = (unsigned char) s[i + 2];
+        const unsigned char c3 = (unsigned char) s[i + 3];
+        if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c0 & 0x07) << 18) | ((uint32_t)(c1 & 0x3F) << 12) | ((uint32_t)(c2 & 0x3F) << 6) | (uint32_t)(c3 & 0x3F);
+            i += 4;
+            return true;
+        }
+    }
+
+    cp = 0x20;
+    i += 1;
+    return true;
+}
+
+static bool kaytek_is_hebrew(uint32_t cp) {
+    return cp >= 0x0590 && cp <= 0x05FF;
+}
+
+static bool kaytek_is_non_hebrew_letter_for_mixed_word(uint32_t cp) {
+    return
+        (cp >= 0x0041 && cp <= 0x005A) || // Latin uppercase
+        (cp >= 0x0061 && cp <= 0x007A) || // Latin lowercase
+        (cp >= 0x00C0 && cp <= 0x024F) || // Latin extended
+        (cp >= 0x0400 && cp <= 0x04FF) || // Cyrillic
+        (cp >= 0x0600 && cp <= 0x06FF) || // Arabic
+        (cp >= 0x0900 && cp <= 0x097F) || // Devanagari
+        (cp >= 0x0980 && cp <= 0x09FF) || // Bengali
+        (cp >= 0x0A00 && cp <= 0x0A7F) || // Gurmukhi
+        (cp >= 0x0A80 && cp <= 0x0AFF) || // Gujarati
+        (cp >= 0x0B00 && cp <= 0x0B7F) || // Oriya
+        (cp >= 0x0B80 && cp <= 0x0BFF) || // Tamil
+        (cp >= 0x0C00 && cp <= 0x0C7F) || // Telugu
+        (cp >= 0x0C80 && cp <= 0x0CFF) || // Kannada
+        (cp >= 0x0D00 && cp <= 0x0D7F) || // Malayalam
+        (cp >= 0x0D80 && cp <= 0x0DFF) || // Sinhala
+        (cp >= 0x0E00 && cp <= 0x0E7F) || // Thai
+        (cp >= 0x3040 && cp <= 0x30FF) || // Hiragana + Katakana
+        (cp >= 0x3400 && cp <= 0x4DBF) || // CJK Extension A
+        (cp >= 0x4E00 && cp <= 0x9FFF) || // CJK Unified Ideographs
+        (cp >= 0xAC00 && cp <= 0xD7AF);   // Hangul
+}
+
+static bool kaytek_is_foreign_letter(uint32_t cp) {
+    return
+        (cp >= 0x0041 && cp <= 0x005A) ||
+        (cp >= 0x0061 && cp <= 0x007A) ||
+        (cp >= 0x00C0 && cp <= 0x024F) ||
+        (cp >= 0x0370 && cp <= 0x03FF) ||
+        (cp >= 0x0400 && cp <= 0x04FF) ||
+        (cp >= 0x0600 && cp <= 0x06FF) || // Arabic
+        (cp >= 0x0900 && cp <= 0x097F) || // Devanagari
+        (cp >= 0x0980 && cp <= 0x09FF) || // Bengali
+        (cp >= 0x0A00 && cp <= 0x0A7F) || // Gurmukhi
+        (cp >= 0x0A80 && cp <= 0x0AFF) || // Gujarati
+        (cp >= 0x0B00 && cp <= 0x0B7F) || // Oriya
+        (cp >= 0x0B80 && cp <= 0x0BFF) || // Tamil
+        (cp >= 0x0C00 && cp <= 0x0C7F) || // Telugu
+        (cp >= 0x0C80 && cp <= 0x0CFF) || // Kannada
+        (cp >= 0x0D00 && cp <= 0x0D7F) || // Malayalam
+        (cp >= 0x0D80 && cp <= 0x0DFF) || // Sinhala
+        (cp >= 0x3040 && cp <= 0x30FF) ||
+        (cp >= 0x3400 && cp <= 0x4DBF) ||
+        (cp >= 0x4E00 && cp <= 0x9FFF) ||
+        (cp >= 0xAC00 && cp <= 0xD7AF);
+}
+
+
+static bool kaytek_piece_has_devanagari(const std::string & piece) {
+    size_t i = 0;
+    uint32_t cp = 0;
+
+    while (kaytek_utf8_next(piece, i, cp)) {
+        if (cp >= 0x0900 && cp <= 0x097F) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool kaytek_is_word_boundary(uint32_t cp) {
+    return
+        cp <= 0x20 ||
+        cp == '.' || cp == ',' || cp == '!' || cp == '?' ||
+        cp == ';' || cp == ':' ||
+        cp == '(' || cp == ')' || cp == '[' || cp == ']' ||
+        cp == '{' || cp == '}' ||
+        cp == '"' || cp == '\'' ||
+        cp == '-' || cp == 0x2013 || cp == 0x2014 ||
+        cp == '/' || cp == '\\' ||
+        cp == 0x05BE;
+}
+
+struct kaytek_script_state {
+    bool has_hebrew = false;
+    bool has_foreign = false;
+};
+
+static void kaytek_apply_cp(kaytek_script_state & st, uint32_t cp) {
+    if (kaytek_is_word_boundary(cp)) {
+        st.has_hebrew = false;
+        st.has_foreign = false;
+        return;
+    }
+
+    if (kaytek_is_hebrew(cp)) {
+        st.has_hebrew = true;
+    } else if (kaytek_is_non_hebrew_letter_for_mixed_word(cp)) {
+        // gpt0605: mixed-word guard treats Latin as non-Hebrew; chosen separately from Hebrew+Latin-only mode.
+        st.has_foreign = true;
+    }
+}
+
+static kaytek_script_state kaytek_state_from_generated_text(const std::string & generated_text) {
+    kaytek_script_state st;
+    size_t i = 0;
+    uint32_t cp = 0;
+
+    while (kaytek_utf8_next(generated_text, i, cp)) {
+        kaytek_apply_cp(st, cp);
+    }
+
+    return st;
+}
+
+static bool kaytek_piece_would_mix_word(kaytek_script_state st, const std::string & piece) {
+    size_t i = 0;
+    uint32_t cp = 0;
+
+    while (kaytek_utf8_next(piece, i, cp)) {
+        kaytek_apply_cp(st, cp);
+        if (st.has_hebrew && st.has_foreign) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static void kaytek_mask_mixed_script_candidates(
+        struct llama_context * ctx,
+        llama_token_data_array & cur_p,
+        bool word_has_hebrew,
+        bool word_has_foreign) {
+    const kaytek_script_state st = {
+        word_has_hebrew,
+        word_has_foreign
+    };
+
+    for (size_t i = 0; i < cur_p.size; ++i) {
+        const llama_token tok = cur_p.data[i].id;
+        const std::string piece = common_token_to_piece(ctx, tok, false);
+
+        if (kaytek_piece_would_mix_word(st, piece)) {
+            cur_p.data[i].logit = -INFINITY;
+            cur_p.data[i].p = 0.0f;
+        }
+    }
+
+    cur_p.selected = -1;
+    cur_p.sorted = false;
+}
+
+llama_token common_sampler_sample_kaytek_no_mixed_script(
+        struct common_sampler * gsmpl,
+        struct llama_context * ctx,
+        int idx,
+        bool word_has_hebrew,
+        bool word_has_foreign,
+        bool grammar_first) {
+    gsmpl->set_logits(ctx, idx);
+
+    auto & grmr  = gsmpl->grmr;
+    auto & chain = gsmpl->chain;
+    auto & cur_p = gsmpl->cur_p;
+
+    kaytek_mask_mixed_script_candidates(ctx, cur_p, word_has_hebrew, word_has_foreign);
+
+    if (grammar_first) {
+        llama_sampler_apply(grmr, &cur_p);
+    }
+
+    llama_sampler_apply(chain, &cur_p);
+
+    GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check mixed-script filter / sampling configuration");
+
+    const llama_token id = cur_p.data[cur_p.selected].id;
+
+    if (grammar_first) {
+        return id;
+    }
+
+    {
+        llama_token_data single_token_data = { id, 1.0f, 0.0f };
+        llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
+
+        llama_sampler_apply(grmr, &single_token_data_array);
+
+        const bool is_valid = single_token_data_array.data[0].logit != -INFINITY;
+        if (is_valid) {
+            return id;
+        }
+    }
+
+    gsmpl->set_logits(ctx, idx);
+    kaytek_mask_mixed_script_candidates(ctx, cur_p, word_has_hebrew, word_has_foreign);
+    llama_sampler_apply(grmr,  &cur_p);
+    llama_sampler_apply(chain, &cur_p);
+
+    GGML_ASSERT(cur_p.selected != -1 && "no selected token during re-sampling - check mixed-script filter / grammar configuration");
+
+    return cur_p.data[cur_p.selected].id;
+}
+
+
+
+static bool kaytek_is_latin(uint32_t cp) {
+    return
+        (cp >= 0x0041 && cp <= 0x005A) || // Latin uppercase
+        (cp >= 0x0061 && cp <= 0x007A) || // Latin lowercase
+        (cp >= 0x00C0 && cp <= 0x024F);   // Latin extended
+}
+
+static bool kaytek_is_blocked_non_hebrew_non_latin_letter(uint32_t cp) {
+    return
+        (cp >= 0x0400 && cp <= 0x04FF) || // Cyrillic
+        (cp >= 0x0600 && cp <= 0x06FF) || // Arabic
+        (cp >= 0x0900 && cp <= 0x097F) || // Devanagari
+        (cp >= 0x0980 && cp <= 0x09FF) || // Bengali
+        (cp >= 0x0A00 && cp <= 0x0A7F) || // Gurmukhi
+        (cp >= 0x0A80 && cp <= 0x0AFF) || // Gujarati
+        (cp >= 0x0B00 && cp <= 0x0B7F) || // Oriya
+        (cp >= 0x0B80 && cp <= 0x0BFF) || // Tamil
+        (cp >= 0x0C00 && cp <= 0x0C7F) || // Telugu
+        (cp >= 0x0C80 && cp <= 0x0CFF) || // Kannada
+        (cp >= 0x0D00 && cp <= 0x0D7F) || // Malayalam
+        (cp >= 0x0D80 && cp <= 0x0DFF) || // Sinhala
+        (cp >= 0x0E00 && cp <= 0x0E7F) || // Thai
+        (cp >= 0x3040 && cp <= 0x30FF) || // Hiragana + Katakana
+        (cp >= 0x3400 && cp <= 0x4DBF) || // CJK Extension A
+        (cp >= 0x4E00 && cp <= 0x9FFF);   // CJK Unified Ideographs
+}
+
+static void kaytek_mask_non_hebrew_non_latin_candidates(
+        struct llama_context * ctx,
+        llama_token_data_array & cur_p) {
+    for (size_t i = 0; i < cur_p.size; ++i) {
+        const llama_token tok = cur_p.data[i].id;
+        const std::string piece = common_token_to_piece(ctx, tok, false);
+
+        size_t j = 0;
+        uint32_t cp = 0;
+        while (kaytek_utf8_next(piece, j, cp)) {
+            if ((cp >= 0x0900 && cp <= 0x097F) || kaytek_is_blocked_non_hebrew_non_latin_letter(cp)) {
+                // gpt0604: Devanagari hard-block in Hebrew+Latin mode; chosen because classifier missed Hindi despite active sampler.
+                cur_p.data[i].logit = -INFINITY;
+                cur_p.data[i].p = 0.0f;
+                break;
+            }
+        }
+    }
+
+    cur_p.selected = -1;
+    cur_p.sorted = false;
+}
+
+llama_token common_sampler_sample_kaytek_hebrew_latin_only(
+        struct common_sampler * gsmpl,
+        struct llama_context * ctx,
+        int idx,
+        bool grammar_first) {
+    gsmpl->set_logits(ctx, idx);
+
+    auto & grmr  = gsmpl->grmr;
+    auto & chain = gsmpl->chain;
+    auto & cur_p = gsmpl->cur_p;
+
+    kaytek_mask_non_hebrew_non_latin_candidates(ctx, cur_p);
+
+    if (grammar_first) {
+        llama_sampler_apply(grmr, &cur_p);
+    }
+
+    llama_sampler_apply(chain, &cur_p);
+
+    GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check Hebrew/Latin script filter / sampling configuration");
+
+    const llama_token id = cur_p.data[cur_p.selected].id;
+    const std::string kaytek_selected_piece = common_token_to_piece(ctx, id, false);
+
+    if (kaytek_piece_has_devanagari(kaytek_selected_piece)) {
+        fprintf(stderr, "gpt0604 kaytek HINDI_SELECTED tok=%d piece=[%s] hebrew_latin_only_sampler=1\\n",
+                id,
+                kaytek_selected_piece.c_str());
+    }
+
+    if (grammar_first) {
+        return id;
+    }
+
+    {
+        llama_token_data single_token_data = { id, 1.0f, 0.0f };
+        llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
+
+        llama_sampler_apply(grmr, &single_token_data_array);
+
+        const bool is_valid = single_token_data_array.data[0].logit != -INFINITY;
+        if (is_valid) {
+            return id;
+        }
+    }
+
+    gsmpl->set_logits(ctx, idx);
+    kaytek_mask_non_hebrew_non_latin_candidates(ctx, cur_p);
+    llama_sampler_apply(grmr,  &cur_p);
+    llama_sampler_apply(chain, &cur_p);
+
+    GGML_ASSERT(cur_p.selected != -1 && "no selected token during re-sampling - check Hebrew/Latin script filter / grammar configuration");
+
+    return cur_p.data[cur_p.selected].id;
+}
+
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
