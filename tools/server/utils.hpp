@@ -23,6 +23,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <memory>
 #include <cinttypes>
@@ -1083,8 +1084,38 @@ struct server_tokens {
 
 private: // disallow accessing these members directly, risking out-of-sync
 
+    struct mtmd_chunk_data {
+        mtmd_input_chunk_type type = MTMD_INPUT_CHUNK_TYPE_TEXT;
+        llama_pos n_pos = 0;
+        std::string id;
+        mtmd::input_chunk_ptr chunk;
+
+        mtmd_chunk_data() = default;
+
+        explicit mtmd_chunk_data(const mtmd_input_chunk * src) {
+            type = mtmd_input_chunk_get_type(src);
+            n_pos = mtmd_input_chunk_get_n_pos(src);
+            const char * src_id = mtmd_input_chunk_get_id(src);
+            if (src_id != nullptr) {
+                id = src_id;
+            }
+
+            if (type == MTMD_INPUT_CHUNK_TYPE_IMAGE || type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
+                chunk = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(src));
+            }
+        }
+
+        mtmd_chunk_data(mtmd_input_chunk_type type, llama_pos n_pos, std::string id)
+            : type(type), n_pos(n_pos), id(std::move(id)) {
+        }
+
+        bool has_payload() const {
+            return chunk != nullptr;
+        }
+    };
+
     // map a **start** position in tokens to the image chunk
-    std::unordered_map<llama_pos, mtmd::input_chunk_ptr> map_pos_to_media;
+    std::unordered_map<llama_pos, mtmd_chunk_data> map_pos_to_media;
 
     // list of tokens
     // it can include LLAMA_TOKEN_NULL, which is used to indicate a token that is not a text token
@@ -1140,7 +1171,7 @@ public:
         return oss.str();
     }
 
-    const mtmd::input_chunk_ptr & find_chunk(llama_pos pos) const {
+    const mtmd_chunk_data & find_media(llama_pos pos) const {
         auto it = map_pos_to_media.find(pos);
         if (it != map_pos_to_media.end()) {
             return it->second;
@@ -1166,8 +1197,7 @@ public:
             for (int i = 0; i < n_pos; ++i) {
                 tokens.emplace_back(LLAMA_TOKEN_NULL);
             }
-            mtmd::input_chunk_ptr new_chunk(mtmd_input_chunk_copy(chunk));
-            map_pos_to_media[start_pos] = std::move(new_chunk);
+            map_pos_to_media[start_pos] = mtmd_chunk_data(chunk);
         } else if (type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
             size_t n_tokens;
             auto text_tokens = mtmd_input_chunk_get_tokens_text(chunk, &n_tokens);
@@ -1182,19 +1212,33 @@ public:
     // appends server tokens, updates the media map. copies media chunks.
     void push_back(server_tokens & tokens) {
         size_t start_pos = size();
-        for (size_t i = 0; i < tokens.size(); i++) {
-            push_back(tokens[i]);
-        }
+        this->tokens.insert(this->tokens.end(), tokens.tokens.begin(), tokens.tokens.end());
         if (tokens.has_mtmd) {
             // Assert if we are copying MTMD chunks to a server_tokens that does not have mtmd.
             // We could also just check, but this will prevent silently dropping MTMD data.
             GGML_ASSERT(has_mtmd);
-            for (auto it = tokens.map_pos_to_media.begin(); it != tokens.map_pos_to_media.end(); ) {
-                auto chunk = tokens.map_pos_to_media[it->first].get();
-                mtmd::input_chunk_ptr new_chunk(mtmd_input_chunk_copy(chunk));
-                map_pos_to_media[start_pos+it->first] = std::move(new_chunk);
+            for (const auto & it : tokens.map_pos_to_media) {
+                mtmd_chunk_data copied;
+                copied.type = it.second.type;
+                copied.n_pos = it.second.n_pos;
+                copied.id = it.second.id;
+                if (it.second.chunk) {
+                    copied.chunk = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(it.second.chunk.get()));
+                }
+                map_pos_to_media[start_pos + it.first] = std::move(copied);
             }
         }
+    }
+
+    void push_back_mtmd_placeholder(mtmd_input_chunk_type type, llama_pos n_pos, const std::string & id) {
+        GGML_ASSERT(has_mtmd);
+        GGML_ASSERT(type == MTMD_INPUT_CHUNK_TYPE_IMAGE || type == MTMD_INPUT_CHUNK_TYPE_AUDIO);
+
+        llama_pos start_pos = tokens.size();
+        for (llama_pos i = 0; i < n_pos; ++i) {
+            tokens.emplace_back(LLAMA_TOKEN_NULL);
+        }
+        map_pos_to_media[start_pos] = mtmd_chunk_data(type, n_pos, id);
     }
 
     // for compatibility with context shift and prompt truncation
@@ -1225,6 +1269,7 @@ public:
 
     void clear() {
         tokens.clear();
+        map_pos_to_media.clear();
     }
 
     void keep_first(size_t n) {
@@ -1243,7 +1288,7 @@ public:
                 llama_token last_token = tokens[n - 1];
                 // make sure we never remove tokens in the middle of an image
                 if (last_token == LLAMA_TOKEN_NULL) {
-                    find_chunk(n - 1); // will throw an error if the token is not begin-of-chunk
+                    find_media(n - 1); // will throw an error if the token is not begin-of-chunk
                 }
             }
             // remove all image chunks that are not used anymore
@@ -1278,13 +1323,13 @@ public:
 
             if (ai == LLAMA_TOKEN_NULL && bi == LLAMA_TOKEN_NULL) {
                 GGML_ASSERT(has_mtmd);
-                const auto & a_chunk =   find_chunk(i);
-                const auto & b_chunk = b.find_chunk(i);
-                GGML_ASSERT(a_chunk && b_chunk);
-                std::string ai_id  = mtmd_input_chunk_get_id(a_chunk.get());
-                std::string bi_id  = mtmd_input_chunk_get_id(b_chunk.get());
-                size_t a_pos       = mtmd_input_chunk_get_n_pos(a_chunk.get());
-                size_t b_pos       = mtmd_input_chunk_get_n_pos(b_chunk.get());
+                GGML_ASSERT(b.has_mtmd);
+                const auto & a_chunk =   find_media(i);
+                const auto & b_chunk = b.find_media(i);
+                std::string ai_id  = a_chunk.id;
+                std::string bi_id  = b_chunk.id;
+                size_t a_pos       = a_chunk.n_pos;
+                size_t b_pos       = b_chunk.n_pos;
                 if (ai_id == bi_id && a_pos == b_pos) {
                     GGML_ASSERT(a_pos > 0 && "Invalid media chunk"); // should never happen
                     i += a_pos - 1; // will be +1 by the for loop
@@ -1311,8 +1356,19 @@ public:
             auto & t = tokens[i];
             if (t == LLAMA_TOKEN_NULL) {
                 try {
-                    const auto & chunk = find_chunk(i);
-                    size_t n_pos = mtmd_input_chunk_get_n_pos(chunk.get());
+                    const auto & chunk = find_media(i);
+                    if (chunk.type != MTMD_INPUT_CHUNK_TYPE_IMAGE && chunk.type != MTMD_INPUT_CHUNK_TYPE_AUDIO) {
+                        return false;
+                    }
+                    size_t n_pos = chunk.n_pos;
+                    if (n_pos == 0 || i + n_pos > tokens.size()) {
+                        return false;
+                    }
+                    for (size_t j = i; j < i + n_pos; ++j) {
+                        if (tokens[j] != LLAMA_TOKEN_NULL) {
+                            return false;
+                        }
+                    }
                     i += n_pos - 1; // will be +1 by the for loop
                 } catch (const std::exception & e) {
                     return false;
@@ -1331,15 +1387,18 @@ public:
                 llama_pos n_past,
                 int32_t seq_id,
                 llama_pos & n_pos_out) {
-        auto & chunk = find_chunk(n_past);
-        const char * name = mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE
+        auto & chunk = find_media(n_past);
+        if (!chunk.has_payload()) {
+            throw std::runtime_error("Multimodal chunk payload is not available");
+        }
+        const char * name = chunk.type == MTMD_INPUT_CHUNK_TYPE_IMAGE
                             ? "image" : "audio";
         SRV_INF("processing %s...\n", name);
         int32_t n_batch = llama_n_batch(ctx);
         int64_t t0 = ggml_time_ms();
         llama_pos new_n_past = n_past;
         int32_t result = mtmd_helper_eval_chunk_single(mctx, ctx,
-            chunk.get(),
+            chunk.chunk.get(),
             n_past,
             seq_id,
             n_batch,
@@ -1353,6 +1412,53 @@ public:
         }
         n_pos_out = new_n_past;
         return 0;
+    }
+
+    json to_json() const {
+        json result = {
+            { "has_mtmd", has_mtmd },
+            { "tokens",   tokens    },
+        };
+
+        if (!has_mtmd) {
+            return result;
+        }
+
+        json media = json::array();
+        for (const auto & it : map_pos_to_media) {
+            media.push_back({
+                { "start_pos", it.first },
+                { "n_pos",     it.second.n_pos },
+                { "type",      static_cast<int>(it.second.type) },
+                { "id",        it.second.id },
+            });
+        }
+
+        result["media"] = std::move(media);
+        return result;
+    }
+
+    static server_tokens from_json(const json & data) {
+        server_tokens result;
+        result.has_mtmd = json_value(data, "has_mtmd", false);
+        result.tokens = data.at("tokens").get<llama_tokens>();
+
+        if (!result.has_mtmd) {
+            return result;
+        }
+
+        if (data.contains("media")) {
+            result.map_pos_to_media.clear();
+            for (const auto & entry : data.at("media")) {
+                const auto type = static_cast<mtmd_input_chunk_type>(entry.at("type").get<int>());
+                const auto start_pos = entry.at("start_pos").get<llama_pos>();
+                const auto n_pos = entry.at("n_pos").get<llama_pos>();
+                const auto id = json_value(entry, "id", std::string());
+                result.map_pos_to_media[start_pos] = mtmd_chunk_data(type, n_pos, id);
+            }
+        }
+
+        return result;
     }
 };
 

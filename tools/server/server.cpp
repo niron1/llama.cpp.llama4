@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <signal.h>
@@ -34,6 +35,125 @@
 using json = nlohmann::ordered_json;
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+static constexpr uint32_t SERVER_SLOT_STATE_MTMD_MAGIC   = 0x53534d4d; // SSMM
+static constexpr uint32_t SERVER_SLOT_STATE_MTMD_VERSION = 1;
+
+static void server_slot_state_write_u32(std::ostream & out, uint32_t value) {
+    out.write(reinterpret_cast<const char *>(&value), sizeof(value));
+}
+
+static void server_slot_state_write_u64(std::ostream & out, uint64_t value) {
+    out.write(reinterpret_cast<const char *>(&value), sizeof(value));
+}
+
+static bool server_slot_state_read_u32(std::istream & in, uint32_t & value) {
+    return static_cast<bool>(in.read(reinterpret_cast<char *>(&value), sizeof(value)));
+}
+
+static bool server_slot_state_read_u64(std::istream & in, uint64_t & value) {
+    return static_cast<bool>(in.read(reinterpret_cast<char *>(&value), sizeof(value)));
+}
+
+static size_t server_slot_state_save_file(llama_context * ctx, llama_seq_id seq_id, const server_tokens & tokens, const std::string & filepath) {
+    if (!tokens.has_mtmd) {
+        const llama_tokens & text_tokens = tokens.get_text_tokens();
+        return llama_state_seq_save_file(ctx, filepath.c_str(), seq_id, text_tokens.data(), text_tokens.size());
+    }
+
+    const json tokens_json = tokens.to_json();
+    const std::string tokens_blob = tokens_json.dump();
+
+    const size_t state_size = llama_state_seq_get_size_ext(ctx, seq_id, 0);
+    std::vector<uint8_t> state_blob(state_size);
+    const size_t written_state = llama_state_seq_get_data_ext(ctx, state_blob.data(), state_blob.size(), seq_id, 0);
+    GGML_ASSERT(written_state == state_blob.size());
+
+    std::ofstream out(filepath, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return 0;
+    }
+
+    server_slot_state_write_u32(out, SERVER_SLOT_STATE_MTMD_MAGIC);
+    server_slot_state_write_u32(out, SERVER_SLOT_STATE_MTMD_VERSION);
+    server_slot_state_write_u64(out, tokens_blob.size());
+    out.write(tokens_blob.data(), tokens_blob.size());
+    server_slot_state_write_u64(out, written_state);
+    out.write(reinterpret_cast<const char *>(state_blob.data()), written_state);
+
+    if (!out.good()) {
+        return 0;
+    }
+
+    return sizeof(uint32_t) * 2 + sizeof(uint64_t) * 2 + tokens_blob.size() + written_state;
+}
+
+static size_t server_slot_state_load_file(
+        llama_context * ctx,
+        const std::string & filepath,
+        llama_seq_id seq_id,
+        size_t token_capacity,
+        server_tokens & tokens_out) {
+    std::ifstream in(filepath, std::ios::binary);
+    if (!in) {
+        return 0;
+    }
+
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    if (!server_slot_state_read_u32(in, magic) || !server_slot_state_read_u32(in, version)) {
+        return 0;
+    }
+
+    if (magic != SERVER_SLOT_STATE_MTMD_MAGIC || version != SERVER_SLOT_STATE_MTMD_VERSION) {
+        llama_tokens tokens(token_capacity);
+        size_t token_count = 0;
+        const size_t nread = llama_state_seq_load_file(ctx, filepath.c_str(), seq_id, tokens.data(), tokens.size(), &token_count);
+        if (nread == 0) {
+            return 0;
+        }
+        tokens.resize(token_count);
+        tokens_out = server_tokens(tokens, false);
+        return nread;
+    }
+
+    uint64_t tokens_size = 0;
+    if (!server_slot_state_read_u64(in, tokens_size)) {
+        return 0;
+    }
+
+    std::string tokens_blob(tokens_size, '\0');
+    if (!in.read(tokens_blob.data(), tokens_blob.size())) {
+        return 0;
+    }
+
+    uint64_t state_size = 0;
+    if (!server_slot_state_read_u64(in, state_size)) {
+        return 0;
+    }
+
+    std::vector<uint8_t> state_blob(state_size);
+    if (!in.read(reinterpret_cast<char *>(state_blob.data()), state_blob.size())) {
+        return 0;
+    }
+
+    auto parsed = json::parse(tokens_blob, nullptr, false);
+    if (parsed.is_discarded()) {
+        return 0;
+    }
+
+    tokens_out = server_tokens::from_json(parsed);
+    if (tokens_out.size() > token_capacity || !tokens_out.validate(ctx)) {
+        return 0;
+    }
+
+    const size_t nread = llama_state_seq_set_data_ext(ctx, state_blob.data(), state_blob.size(), seq_id, 0);
+    if (nread != state_blob.size()) {
+        return 0;
+    }
+
+    return sizeof(uint32_t) * 2 + sizeof(uint64_t) * 2 + tokens_blob.size() + state_blob.size();
+}
 
 enum stop_type {
     STOP_TYPE_NONE,
@@ -2862,15 +2982,6 @@ struct server_context {
         queue_results.send(std::move(res));
     }
 
-    // if multimodal is enabled, send an error and return false
-    bool ensure_no_mtmd(const int id_task) {
-        if (mctx) {
-            send_error(id_task, "This feature is not supported by multimodal", ERROR_TYPE_NOT_SUPPORTED);
-            return false;
-        }
-        return true;
-    }
-
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress) {
         auto res = std::make_unique<server_task_result_cmpl_partial>();
 
@@ -3235,10 +3346,6 @@ struct server_context {
                 } break;
             case SERVER_TASK_TYPE_SLOT_SAVE:
                 {
-                    if (!ensure_no_mtmd(task.id)) {
-                        break;
-                    }
-
                     int id_slot = task.slot_action.slot_id;
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
@@ -3258,8 +3365,11 @@ struct server_context {
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
-                    const llama_tokens & tokens = slot->cache_tokens.get_text_tokens();
-                    const size_t nwrite = llama_state_seq_save_file(ctx, filepath.c_str(), slot->id, tokens.data(), token_count);
+                    const size_t nwrite = server_slot_state_save_file(ctx, slot->id, slot->cache_tokens, filepath);
+                    if (nwrite == 0) {
+                        send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
+                        break;
+                    }
 
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
@@ -3276,7 +3386,6 @@ struct server_context {
                 } break;
             case SERVER_TASK_TYPE_SLOT_RESTORE:
                 {
-                    if (!ensure_no_mtmd(task.id)) break;
                     int id_slot = task.slot_action.slot_id;
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
@@ -3295,18 +3404,15 @@ struct server_context {
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
-                    llama_tokens tokens;
-                    tokens.resize(slot->n_ctx);
-                    size_t token_count = 0;
-                    size_t nread = llama_state_seq_load_file(ctx, filepath.c_str(), slot->id, tokens.data(), tokens.size(), &token_count);
+                    server_tokens restored_tokens;
+                    size_t nread = server_slot_state_load_file(ctx, filepath, slot->id, slot->n_ctx, restored_tokens);
                     if (nread == 0) {
                         slot->cache_tokens.clear(); // KV may already been invalidated?
                         send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    tokens.resize(token_count);
-                    slot->cache_tokens.clear();
-                    slot->cache_tokens.insert(tokens);
+                    const size_t token_count = restored_tokens.size();
+                    slot->cache_tokens = std::move(restored_tokens);
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -3323,7 +3429,6 @@ struct server_context {
                 } break;
             case SERVER_TASK_TYPE_SLOT_ERASE:
                 {
-                    if (!ensure_no_mtmd(task.id)) break;
                     int id_slot = task.slot_action.slot_id;
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
@@ -3768,8 +3873,9 @@ struct server_context {
 
                         // add the image chunk to cache
                         {
-                            const auto & chunk = slot.prompt_tokens.find_chunk(slot.n_past);
-                            slot.cache_tokens.push_back(chunk.get()); // copy
+                            const auto & chunk = slot.prompt_tokens.find_media(slot.n_past);
+                            GGML_ASSERT(chunk.chunk);
+                            slot.cache_tokens.push_back(chunk.chunk.get()); // copy
                         }
 
                         slot.n_past                    += n_pos;
